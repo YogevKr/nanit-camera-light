@@ -1,0 +1,15 @@
+# Secrets
+.env
+
+# Python / virtualenv
+__pycache__/
+*.pyc
+.venv/
+
+# Reverse-engineering artifacts / binaries
+*.apk
+apktool-out/
+jadx-out/
+
+# Local scratch
+.DS_Store

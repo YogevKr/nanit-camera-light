@@ -1,0 +1,78 @@
+# Home Assistant package for Nanit nightlight control via nanit-light CLI.
+#
+# Before enabling:
+# 1) Update CAMERA_UID below.
+# 2) Ensure the CLI exists at /config/nanit-camera-light on the HA runtime host.
+# 3) Run one-time login on that same host:
+#    /config/nanit-camera-light/.venv/bin/python /config/nanit-camera-light/nanit_light_cli.py \
+#      login --email "<email>" --password "<password>" --prompt-mfa \
+#      --token-cache /config/nanit-light-auth.json
+#
+# Then include this package from configuration.yaml:
+# homeassistant:
+#   packages: !include_dir_named packages
+
+input_boolean:
+  nanit_nightlight_state:
+    name: Nanit Nightlight State
+
+input_number:
+  nanit_nightlight_brightness_pct:
+    name: Nanit Nightlight Brightness
+    min: 0
+    max: 100
+    step: 1
+    mode: slider
+
+shell_command:
+  nanit_light_on: >-
+    /config/nanit-camera-light/.venv/bin/python /config/nanit-camera-light/nanit_light_cli.py
+    on --camera-uid CAMERA_UID --token-cache /config/nanit-light-auth.json
+  nanit_light_off: >-
+    /config/nanit-camera-light/.venv/bin/python /config/nanit-camera-light/nanit_light_cli.py
+    off --camera-uid CAMERA_UID --token-cache /config/nanit-light-auth.json
+  nanit_light_set: >-
+    /config/nanit-camera-light/.venv/bin/python /config/nanit-camera-light/nanit_light_cli.py
+    set {{ pct | int }} --camera-uid CAMERA_UID --token-cache /config/nanit-light-auth.json
+
+template:
+  - light:
+      - name: Nanit Nightlight
+        unique_id: nanit_nightlight
+        state: "{{ is_state('input_boolean.nanit_nightlight_state', 'on') }}"
+        level: "{{ (states('input_number.nanit_nightlight_brightness_pct') | int(23) * 255 / 100) | round(0) | int }}"
+        optimistic: true
+        turn_on:
+          - action: shell_command.nanit_light_on
+          - if:
+              - condition: template
+                value_template: "{{ brightness is defined }}"
+            then:
+              - action: shell_command.nanit_light_set
+                data:
+                  pct: "{{ ((brightness | int) * 100 / 255) | round(0) | int }}"
+              - action: input_number.set_value
+                target:
+                  entity_id: input_number.nanit_nightlight_brightness_pct
+                data:
+                  value: "{{ ((brightness | int) * 100 / 255) | round(0) | int }}"
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.nanit_nightlight_state
+        turn_off:
+          - action: shell_command.nanit_light_off
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.nanit_nightlight_state
+        set_level:
+          - action: shell_command.nanit_light_set
+            data:
+              pct: "{{ ((brightness | int) * 100 / 255) | round(0) | int }}"
+          - action: input_number.set_value
+            target:
+              entity_id: input_number.nanit_nightlight_brightness_pct
+            data:
+              value: "{{ ((brightness | int) * 100 / 255) | round(0) | int }}"
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.nanit_nightlight_state

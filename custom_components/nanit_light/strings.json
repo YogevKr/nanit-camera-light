@@ -1,0 +1,42 @@
+{
+  "config": {
+    "flow_title": "Nanit Light",
+    "step": {
+      "user": {
+        "title": "Connect Nanit account",
+        "description": "Enter Nanit credentials. Camera UID is optional when account has a single camera.",
+        "data": {
+          "email": "Email",
+          "password": "Password",
+          "camera_uid": "Camera UID (optional)",
+          "baby_uid": "Baby UID (optional)"
+        }
+      },
+      "mfa": {
+        "title": "MFA verification",
+        "description": "Enter the verification code sent by Nanit.",
+        "data": {
+          "mfa_code": "MFA code",
+          "channel": "Channel"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Nanit",
+        "description": "Enter your Nanit password to refresh credentials.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to Nanit API.",
+      "camera_required": "Multiple/no cameras found. Set camera_uid or baby_uid.",
+      "mfa_enforced": "Account requires MFA enrollment. Complete enrollment in Nanit app first.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This Nanit account is already configured.",
+      "reauth_successful": "Reauthentication successful."
+    }
+  }
+}

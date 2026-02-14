@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nanit-light-cli"
+version = "0.1.0"
+description = "CLI to control Nanit camera nightlight"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "websocket-client>=1.8.0",
+]
+
+[project.scripts]
+nanit-light = "nanit_light_cli:main"

@@ -1,0 +1,9 @@
+{
+  "name": "Nanit Light",
+  "homeassistant": "2024.8.0",
+  "content_in_root": false,
+  "domains": [
+    "nanit_light"
+  ],
+  "render_readme": true
+}
