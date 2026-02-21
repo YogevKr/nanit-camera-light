@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -26,10 +26,26 @@ TOKEN_REFRESH_HEADERS = {
 
 # Protobuf enums and field numbers from app decompile.
 MESSAGE_TYPE_REQUEST = 1
+MESSAGE_TYPE_RESPONSE = 2
+MESSAGE_REQUEST_FIELD = 2
+MESSAGE_RESPONSE_FIELD = 3
+REQUEST_TYPE_GET_SETTINGS = 4
 REQUEST_TYPE_PUT_SETTINGS = 5
+REQUEST_TYPE_GET_CONTROL = 6
 REQUEST_TYPE_PUT_CONTROL = 7
 REQUEST_CONTROL_FIELD = 15
 REQUEST_SETTINGS_FIELD = 5
+REQUEST_GET_SETTINGS_FIELD = 6
+REQUEST_GET_CONTROL_FIELD = 17
+GET_SETTINGS_ALL_FIELD = 1
+GET_SETTINGS_NIGHTLIGHT_BRIGHTNESS_FIELD = 22
+GET_CONTROL_NIGHTLIGHT_FIELD = 2
+GET_CONTROL_NIGHTLIGHT_TIMEOUT_FIELD = 4
+RESPONSE_REQUEST_ID_FIELD = 1
+RESPONSE_TYPE_FIELD = 2
+RESPONSE_STATUS_CODE_FIELD = 3
+RESPONSE_SETTINGS_FIELD = 6
+RESPONSE_CONTROL_FIELD = 13
 CONTROL_NIGHTLIGHT_FIELD = 3
 CONTROL_NIGHTLIGHT_TIMEOUT_FIELD = 6
 SETTINGS_NIGHTLIGHT_BRIGHTNESS_FIELD = 24
@@ -80,6 +96,12 @@ class CameraTarget:
     baby_uid: str
     baby_name: str
     camera_uid: str
+
+
+@dataclass(frozen=True)
+class NightlightState:
+    is_on: bool
+    brightness_pct: int
 
 
 @dataclass(frozen=True)
@@ -138,7 +160,7 @@ def _build_request(request_id: int, request_type: int, body_field_number: int, b
 def _wrap_message(request_payload: bytes) -> bytes:
     message = bytearray()
     message += _field_varint(1, MESSAGE_TYPE_REQUEST)
-    message += _field_bytes(2, request_payload)
+    message += _field_bytes(MESSAGE_REQUEST_FIELD, request_payload)
     return bytes(message)
 
 
@@ -175,6 +197,164 @@ def build_set_brightness_payload(request_id: int, brightness_pct: int) -> bytes:
         body=settings,
     )
     return _wrap_message(request)
+
+
+def build_get_control_payload(request_id: int) -> bytes:
+    get_control = _field_varint(GET_CONTROL_NIGHTLIGHT_FIELD, 1) + _field_varint(
+        GET_CONTROL_NIGHTLIGHT_TIMEOUT_FIELD, 1
+    )
+    request = _build_request(
+        request_id=request_id,
+        request_type=REQUEST_TYPE_GET_CONTROL,
+        body_field_number=REQUEST_GET_CONTROL_FIELD,
+        body=get_control,
+    )
+    return _wrap_message(request)
+
+
+def build_get_settings_payload(request_id: int) -> bytes:
+    get_settings = _field_varint(GET_SETTINGS_ALL_FIELD, 1) + _field_varint(
+        GET_SETTINGS_NIGHTLIGHT_BRIGHTNESS_FIELD, 1
+    )
+    request = _build_request(
+        request_id=request_id,
+        request_type=REQUEST_TYPE_GET_SETTINGS,
+        body_field_number=REQUEST_GET_SETTINGS_FIELD,
+        body=get_settings,
+    )
+    return _wrap_message(request)
+
+
+def _decode_varint(payload: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while offset < len(payload):
+        current = payload[offset]
+        value |= (current & 0x7F) << shift
+        offset += 1
+        if not (current & 0x80):
+            return value, offset
+        shift += 7
+        if shift >= 64:
+            raise NanitError("invalid protobuf varint")
+    raise NanitError("truncated protobuf varint")
+
+
+def _iter_fields(payload: bytes) -> Iterator[tuple[int, int, int | bytes]]:
+    offset = 0
+    while offset < len(payload):
+        key, offset = _decode_varint(payload, offset)
+        field_number = key >> 3
+        wire_type = key & 0x07
+        if wire_type == 0:
+            value, offset = _decode_varint(payload, offset)
+            yield field_number, wire_type, value
+            continue
+        if wire_type == 1:
+            next_offset = offset + 8
+            if next_offset > len(payload):
+                raise NanitError("truncated protobuf fixed64 field")
+            yield field_number, wire_type, payload[offset:next_offset]
+            offset = next_offset
+            continue
+        if wire_type == 2:
+            length, offset = _decode_varint(payload, offset)
+            next_offset = offset + length
+            if next_offset > len(payload):
+                raise NanitError("truncated protobuf bytes field")
+            yield field_number, wire_type, payload[offset:next_offset]
+            offset = next_offset
+            continue
+        if wire_type == 5:
+            next_offset = offset + 4
+            if next_offset > len(payload):
+                raise NanitError("truncated protobuf fixed32 field")
+            yield field_number, wire_type, payload[offset:next_offset]
+            offset = next_offset
+            continue
+        raise NanitError(f"unsupported protobuf wire type: {wire_type}")
+
+
+def _parse_control_state(payload: bytes) -> bool | None:
+    for field_number, wire_type, value in _iter_fields(payload):
+        if (
+            field_number == CONTROL_NIGHTLIGHT_FIELD
+            and wire_type == 0
+            and isinstance(value, int)
+        ):
+            return value == 1
+    return None
+
+
+def _parse_brightness_pct(payload: bytes) -> int | None:
+    for field_number, wire_type, value in _iter_fields(payload):
+        if (
+            field_number == SETTINGS_NIGHTLIGHT_BRIGHTNESS_FIELD
+            and wire_type == 0
+            and isinstance(value, int)
+        ):
+            return max(0, min(100, value))
+    return None
+
+
+@dataclass(frozen=True)
+class _ParsedWsResponse:
+    request_id: int | None
+    response_type: int | None
+    status_code: int | None
+    is_on: bool | None
+    brightness_pct: int | None
+
+
+def _parse_ws_response(frame: bytes) -> _ParsedWsResponse | None:
+    message_type: int | None = None
+    response_payload: bytes | None = None
+    for field_number, wire_type, value in _iter_fields(frame):
+        if field_number == 1 and wire_type == 0 and isinstance(value, int):
+            message_type = value
+        elif (
+            field_number == MESSAGE_RESPONSE_FIELD
+            and wire_type == 2
+            and isinstance(value, bytes)
+        ):
+            response_payload = value
+
+    if message_type != MESSAGE_TYPE_RESPONSE or response_payload is None:
+        return None
+
+    request_id: int | None = None
+    response_type: int | None = None
+    status_code: int | None = None
+    is_on: bool | None = None
+    brightness_pct: int | None = None
+
+    for field_number, wire_type, value in _iter_fields(response_payload):
+        if (
+            field_number == RESPONSE_REQUEST_ID_FIELD
+            and wire_type == 0
+            and isinstance(value, int)
+        ):
+            request_id = value
+        elif field_number == RESPONSE_TYPE_FIELD and wire_type == 0 and isinstance(value, int):
+            response_type = value
+        elif (
+            field_number == RESPONSE_STATUS_CODE_FIELD
+            and wire_type == 0
+            and isinstance(value, int)
+        ):
+            status_code = value
+        elif field_number == RESPONSE_CONTROL_FIELD and wire_type == 2 and isinstance(value, bytes):
+            is_on = _parse_control_state(value)
+        elif field_number == RESPONSE_SETTINGS_FIELD and wire_type == 2 and isinstance(value, bytes):
+            brightness_pct = _parse_brightness_pct(value)
+
+    return _ParsedWsResponse(
+        request_id=request_id,
+        response_type=response_type,
+        status_code=status_code,
+        is_on=is_on,
+        brightness_pct=brightness_pct,
+    )
 
 
 class NanitApiClient:
@@ -381,6 +561,94 @@ class NanitApiClient:
             raise NanitCameraResolutionError("\n".join(lines))
         return targets[0].camera_uid
 
+    def _open_control_socket(
+        self,
+        token: str,
+        camera_uid: str,
+        *,
+        timeout_seconds: int = 10,
+    ) -> websocket.WebSocket:
+        socket_url = REMOTE_SOCKET_URL_TEMPLATE.format(camera_uid=camera_uid)
+        headers = [f"Authorization: token {token}"]
+        try:
+            return websocket.create_connection(socket_url, header=headers, timeout=timeout_seconds)
+        except Exception as exc:  # noqa: BLE001
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 401 or "401 Unauthorized" in str(exc):
+                raise NanitUnauthorized("WS", socket_url, "websocket unauthorized (401)", None) from exc
+            raise NanitError(f"failed to connect to websocket: {exc}") from exc
+
+    def get_nightlight_state(
+        self,
+        token: str,
+        camera_uid: str,
+        *,
+        request_id: int = 0,
+        timeout_seconds: int = 10,
+        max_frames: int = 24,
+    ) -> NightlightState:
+        base_request_id = request_id if request_id > 0 else 1
+        control_request_id = base_request_id
+        settings_request_id = base_request_id + 1
+        ws = self._open_control_socket(token, camera_uid, timeout_seconds=timeout_seconds)
+        try:
+            ws.settimeout(timeout_seconds)
+            ws.send(
+                build_get_control_payload(request_id=control_request_id),
+                opcode=websocket.ABNF.OPCODE_BINARY,
+            )
+            ws.send(
+                build_get_settings_payload(request_id=settings_request_id),
+                opcode=websocket.ABNF.OPCODE_BINARY,
+            )
+
+            is_on: bool | None = None
+            brightness_pct: int | None = None
+            for _ in range(max_frames):
+                if is_on is not None and brightness_pct is not None:
+                    break
+
+                try:
+                    frame = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    raise NanitError(f"failed to receive control message: {exc}") from exc
+
+                if not isinstance(frame, (bytes, bytearray)):
+                    continue
+
+                response = _parse_ws_response(bytes(frame))
+                if response is None:
+                    continue
+
+                if (
+                    response.request_id == control_request_id
+                    and response.response_type == REQUEST_TYPE_GET_CONTROL
+                ):
+                    if response.status_code not in (None, 200):
+                        raise NanitError(f"GET_CONTROL failed with status {response.status_code}")
+                    if response.is_on is not None:
+                        is_on = response.is_on
+
+                if (
+                    response.request_id == settings_request_id
+                    and response.response_type == REQUEST_TYPE_GET_SETTINGS
+                ):
+                    if response.status_code not in (None, 200):
+                        raise NanitError(f"GET_SETTINGS failed with status {response.status_code}")
+                    if response.brightness_pct is not None:
+                        brightness_pct = response.brightness_pct
+
+            if is_on is None or brightness_pct is None:
+                raise NanitError("failed to fetch complete nightlight state")
+            return NightlightState(is_on=is_on, brightness_pct=brightness_pct)
+        finally:
+            try:
+                ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _send_control_message(
         self,
         token: str,
@@ -389,16 +657,7 @@ class NanitApiClient:
         *,
         timeout_seconds: int = 10,
     ) -> None:
-        socket_url = REMOTE_SOCKET_URL_TEMPLATE.format(camera_uid=camera_uid)
-        headers = [f"Authorization: token {token}"]
-        try:
-            ws = websocket.create_connection(socket_url, header=headers, timeout=timeout_seconds)
-        except Exception as exc:  # noqa: BLE001
-            status_code = getattr(exc, "status_code", None)
-            if status_code == 401 or "401 Unauthorized" in str(exc):
-                raise NanitUnauthorized("WS", socket_url, "websocket unauthorized (401)", None) from exc
-            raise NanitError(f"failed to connect to websocket: {exc}") from exc
-
+        ws = self._open_control_socket(token, camera_uid, timeout_seconds=timeout_seconds)
         try:
             ws.send(payload, opcode=websocket.ABNF.OPCODE_BINARY)
         except Exception as exc:  # noqa: BLE001

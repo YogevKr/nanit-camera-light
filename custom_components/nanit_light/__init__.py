@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, TypeVar
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -28,6 +28,8 @@ from .const import (
     PLATFORMS,
 )
 
+T = TypeVar("T")
+
 
 @dataclass
 class NanitRuntime:
@@ -35,7 +37,7 @@ class NanitRuntime:
 
     client: NanitApiClient
     email: str
-    password: str
+    password: str | None
     baby_uid: str | None
     camera_uid: str | None
     access_token: str | None
@@ -45,7 +47,10 @@ class NanitRuntime:
 def _merged_entry_data(entry: ConfigEntry, runtime: NanitRuntime) -> dict[str, str]:
     data = dict(entry.data)
     data[CONF_EMAIL] = runtime.email
-    data[CONF_PASSWORD] = runtime.password
+    if runtime.password:
+        data[CONF_PASSWORD] = runtime.password
+    else:
+        data.pop(CONF_PASSWORD, None)
     data[CONF_ACCESS_TOKEN] = runtime.access_token or ""
     data[CONF_REFRESH_TOKEN] = runtime.refresh_token or ""
     if runtime.camera_uid:
@@ -64,6 +69,7 @@ async def _async_refresh_or_login(
     entry: ConfigEntry,
     runtime: NanitRuntime,
 ) -> None:
+    refresh_unauthorized: NanitUnauthorized | None = None
     if runtime.refresh_token:
         try:
             session = await hass.async_add_executor_job(
@@ -73,12 +79,20 @@ async def _async_refresh_or_login(
             runtime.refresh_token = session.refresh_token
             await _async_persist_entry(hass, entry, runtime)
             return
+        except NanitUnauthorized as exc:
+            refresh_unauthorized = exc
         except NanitError:
-            # Fall back to full login.
-            pass
+            raise
+
+    if not runtime.password:
+        raise ConfigEntryAuthFailed(
+            "Stored Nanit session expired. Reconfigure integration to reauthenticate."
+        ) from refresh_unauthorized
 
     try:
         session = await hass.async_add_executor_job(runtime.client.login, runtime.email, runtime.password)
+    except NanitUnauthorized as exc:
+        raise ConfigEntryAuthFailed("Invalid Nanit credentials") from exc
     except NanitMfaRequired as exc:
         raise ConfigEntryAuthFailed(
             f"MFA required for account. Reconfigure integration and provide MFA code. {exc}"
@@ -90,6 +104,7 @@ async def _async_refresh_or_login(
 
     runtime.access_token = session.access_token
     runtime.refresh_token = session.refresh_token
+    runtime.password = None
     await _async_persist_entry(hass, entry, runtime)
 
 
@@ -99,7 +114,10 @@ async def _async_bootstrap_entry(
     runtime: NanitRuntime,
 ) -> None:
     if not runtime.access_token:
-        await _async_refresh_or_login(hass, entry, runtime)
+        try:
+            await _async_refresh_or_login(hass, entry, runtime)
+        except NanitError as exc:
+            raise ConfigEntryNotReady(str(exc)) from exc
 
     if not runtime.access_token:
         raise ConfigEntryNotReady("Could not establish Nanit access token")
@@ -114,15 +132,27 @@ async def _async_bootstrap_entry(
                 )
             )
         except NanitUnauthorized:
-            await _async_refresh_or_login(hass, entry, runtime)
-            runtime.camera_uid = await hass.async_add_executor_job(
-                lambda: runtime.client.resolve_camera_uid(
-                    runtime.access_token or "",
-                    camera_uid=None,
-                    baby_uid=runtime.baby_uid,
+            try:
+                await _async_refresh_or_login(hass, entry, runtime)
+            except NanitError as exc:
+                raise ConfigEntryNotReady(str(exc)) from exc
+            try:
+                runtime.camera_uid = await hass.async_add_executor_job(
+                    lambda: runtime.client.resolve_camera_uid(
+                        runtime.access_token or "",
+                        camera_uid=None,
+                        baby_uid=runtime.baby_uid,
+                    )
                 )
-            )
+            except NanitUnauthorized as exc:
+                raise ConfigEntryAuthFailed("Nanit auth failed while resolving camera UID") from exc
+            except NanitCameraResolutionError as exc:
+                raise ConfigEntryNotReady(str(exc)) from exc
+            except NanitError as exc:
+                raise ConfigEntryNotReady(str(exc)) from exc
         except NanitCameraResolutionError as exc:
+            raise ConfigEntryNotReady(str(exc)) from exc
+        except NanitError as exc:
             raise ConfigEntryNotReady(str(exc)) from exc
 
         await _async_persist_entry(hass, entry, runtime)
@@ -131,24 +161,38 @@ async def _async_bootstrap_entry(
 async def async_run_authenticated(
     hass: HomeAssistant,
     entry: ConfigEntry,
-    operation: Callable[[str], None],
-) -> None:
+    operation: Callable[[str], T],
+) -> T:
     """Run a blocking token-based operation with one auth retry."""
     runtime: NanitRuntime = hass.data[DOMAIN][entry.entry_id]
     if not runtime.access_token:
-        await _async_refresh_or_login(hass, entry, runtime)
+        try:
+            await _async_refresh_or_login(hass, entry, runtime)
+        except ConfigEntryAuthFailed as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        except NanitError as exc:
+            raise HomeAssistantError(str(exc)) from exc
 
     if not runtime.access_token:
         raise HomeAssistantError("Nanit auth unavailable")
 
     try:
-        await hass.async_add_executor_job(operation, runtime.access_token)
-        return
+        return await hass.async_add_executor_job(operation, runtime.access_token)
     except NanitUnauthorized:
-        await _async_refresh_or_login(hass, entry, runtime)
+        try:
+            await _async_refresh_or_login(hass, entry, runtime)
+        except ConfigEntryAuthFailed as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        except NanitError as exc:
+            raise HomeAssistantError(str(exc)) from exc
         if not runtime.access_token:
             raise HomeAssistantError("Nanit auth refresh failed")
-        await hass.async_add_executor_job(operation, runtime.access_token)
+        try:
+            return await hass.async_add_executor_job(operation, runtime.access_token)
+        except NanitUnauthorized as exc:
+            raise HomeAssistantError("Nanit unauthorized after token refresh") from exc
+        except NanitError as exc:
+            raise HomeAssistantError(str(exc)) from exc
     except NanitError as exc:
         raise HomeAssistantError(str(exc)) from exc
 
@@ -158,14 +202,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = NanitRuntime(
         client=NanitApiClient(),
         email=str(entry.data.get(CONF_EMAIL, "")),
-        password=str(entry.data.get(CONF_PASSWORD, "")),
+        password=str(entry.data.get(CONF_PASSWORD, "")) or None,
         baby_uid=str(entry.data.get(CONF_BABY_UID, "")) or None,
         camera_uid=str(entry.data.get(CONF_CAMERA_UID, "")) or None,
         access_token=str(entry.data.get(CONF_ACCESS_TOKEN, "")) or None,
         refresh_token=str(entry.data.get(CONF_REFRESH_TOKEN, "")) or None,
     )
-    if not runtime.email or not runtime.password:
+    if not runtime.email:
         raise ConfigEntryAuthFailed("Missing Nanit credentials")
+    if not runtime.access_token and not runtime.refresh_token and not runtime.password:
+        raise ConfigEntryAuthFailed("Missing Nanit auth tokens")
 
     await _async_bootstrap_entry(hass, entry, runtime)
     hass.data.setdefault(DOMAIN, {})

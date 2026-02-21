@@ -9,6 +9,7 @@ from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode, LightEnti
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -40,7 +41,7 @@ class NanitNightlightEntity(RestoreEntity, LightEntity):
 
     _attr_has_entity_name = True
     _attr_name = "Nightlight"
-    _attr_should_poll = False
+    _attr_should_poll = True
     _attr_supported_color_modes = {ColorMode.BRIGHTNESS}
     _attr_color_mode = ColorMode.BRIGHTNESS
 
@@ -83,6 +84,10 @@ class NanitNightlightEntity(RestoreEntity, LightEntity):
             return
 
         request_id = int(time.time())
+        target_brightness_pct: int | None = None
+        if ATTR_BRIGHTNESS in kwargs:
+            target_brightness_pct = _brightness_to_pct(int(kwargs[ATTR_BRIGHTNESS]))
+
         await async_run_authenticated(
             self.hass,
             self._entry,
@@ -95,19 +100,22 @@ class NanitNightlightEntity(RestoreEntity, LightEntity):
         )
         self._is_on = True
 
-        if ATTR_BRIGHTNESS in kwargs:
-            brightness = int(kwargs[ATTR_BRIGHTNESS])
-            self._brightness_pct = _brightness_to_pct(brightness)
-            await async_run_authenticated(
-                self.hass,
-                self._entry,
-                lambda token: self._runtime.client.set_brightness(
-                    token,
-                    self._runtime.camera_uid,
-                    self._brightness_pct,
-                    request_id=request_id,
-                ),
-            )
+        if target_brightness_pct is not None:
+            try:
+                await async_run_authenticated(
+                    self.hass,
+                    self._entry,
+                    lambda token: self._runtime.client.set_brightness(
+                        token,
+                        self._runtime.camera_uid,
+                        target_brightness_pct,
+                        request_id=request_id,
+                    ),
+                )
+                self._brightness_pct = target_brightness_pct
+            except HomeAssistantError:
+                self.async_write_ha_state()
+                raise
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -154,3 +162,21 @@ class NanitNightlightEntity(RestoreEntity, LightEntity):
             return
         pct = _brightness_to_pct(int(kwargs[ATTR_BRIGHTNESS]))
         await self.async_set_brightness_pct(pct)
+
+    async def async_update(self) -> None:
+        """Refresh remote state from camera websocket."""
+        if self._runtime.camera_uid is None:
+            return
+
+        request_id = int(time.time())
+        state = await async_run_authenticated(
+            self.hass,
+            self._entry,
+            lambda token: self._runtime.client.get_nightlight_state(
+                token,
+                self._runtime.camera_uid,
+                request_id=request_id,
+            ),
+        )
+        self._is_on = state.is_on
+        self._brightness_pct = state.brightness_pct
